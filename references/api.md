@@ -1,6 +1,6 @@
 # Scanopy API reference notes
 
-These notes target the user's self-hosted Scanopy 0.17.8 instance. The live schema is authoritative:
+These notes cover Scanopy Community 0.17.8 and 0.20.1. The live schema is authoritative:
 
 ```text
 <configured-scanopy-url>/openapi-public.json
@@ -56,7 +56,11 @@ GET  /api/v1/snapshots
 
 Prefer `include_children=false` on host queries when only host identity is needed. The helper requests children where IP-address display is useful.
 
+On 0.20.1 use `/api/v1/sites`, `/api/v1/discoveries`, and `/api/v1/topologies` instead of their older counterparts above. Hosts expose `site_id` rather than `network_id`. The host, service, discovery and VLAN list filters take `site_ids`; interfaces and IP addresses use `site_id`. Read neighbor references and raw evidence via `GET /api/v1/interfaces/{id}/neighbours`. An empty neighbor response does not prove the port has no physical neighbor.
+
 ## Tagging
+
+The payload examples below are for 0.17.8. Built-in write helpers are disabled on the sites API until the newer payloads have been verified.
 
 Useful endpoints:
 

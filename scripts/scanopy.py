@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import ssl
 import stat
 import sys
@@ -112,6 +113,16 @@ class Client:
         self.token_file = token_file
         self.ca_file = ca_file
         self._token: str | None = None
+        self._uses_sites: bool | None = None
+
+    def uses_sites(self) -> bool:
+        if self._uses_sites is None:
+            info = self.data("GET", "/api/version", authenticated=False) or {}
+            match = re.match(r"^v?(\d+)\.(\d+)\.(\d+)", str(info.get("server_version", "")))
+            if not match:
+                raise ScanopyError("Could not identify the Scanopy server version")
+            self._uses_sites = tuple(map(int, match.groups())) >= (0, 20, 0)
+        return self._uses_sites
 
     def request(
         self,
@@ -216,8 +227,22 @@ def output(data: Any, as_json: bool) -> None:
         print(data)
 
 
+def scope_params(modern: bool, scope_id: str | None, *, singular: bool = False) -> dict[str, Any]:
+    if not scope_id:
+        return {}
+    if not modern:
+        return {"network_id": scope_id}
+    return {"site_id": scope_id} if singular else {"site_ids": [scope_id]}
+
+
 def list_networks(client: Client) -> list[dict[str, Any]]:
-    return client.data("GET", "/api/v1/networks", params={"limit": 0}) or []
+    path = "/api/v1/sites" if client.uses_sites() else "/api/v1/networks"
+    return client.data("GET", path, params={"limit": 0}) or []
+
+
+def require_legacy_write_schema(args: argparse.Namespace, client: Client) -> None:
+    if args.apply and client.uses_sites():
+        raise ScanopyError("This helper's write payload is not verified for the sites API; use the Scanopy UI")
 
 
 def list_tags(client: Client) -> list[dict[str, Any]]:
@@ -275,9 +300,9 @@ def create_tag(
 
 
 def get_unifi_aps(client: Client, network_id: str | None = None) -> list[dict[str, Any]]:
-    params: dict[str, Any] = {"limit": 0, "search": "Unifi Access Point"}
-    if network_id:
-        params["network_id"] = network_id
+    modern = client.uses_sites()
+    params = {"limit": 0, **scope_params(modern, network_id)}
+    params.update({"service_definitions": ["Unifi Access Point"]} if modern else {"search": "Unifi Access Point"})
     services = client.data("GET", "/api/v1/services", params=params) or []
     services = [
         service for service in services
@@ -286,9 +311,8 @@ def get_unifi_aps(client: Client, network_id: str | None = None) -> list[dict[st
     host_ids = sorted({str(service["host_id"]) for service in services if service.get("host_id")})
     if not host_ids:
         return []
-    host_params: dict[str, Any] = {"limit": 0, "ids": host_ids, "include_children": True}
-    if network_id:
-        host_params["network_id"] = network_id
+    host_params = {"limit": 0, "ids": host_ids, "include_children": True,
+                   **scope_params(modern, network_id)}
     hosts = client.data("GET", "/api/v1/hosts", params=host_params) or []
     return sorted(hosts, key=lambda host: str(host.get("name", "")).casefold())
 
@@ -379,7 +403,7 @@ def host_summary(host: dict[str, Any]) -> dict[str, Any]:
     ips = host.get("ip_addresses") or []
     return {
         "id": host.get("id"),
-        "name": host.get("name"),
+        "name": host.get("display_name") or host.get("name") or host.get("hostname"),
         "hostname": host.get("hostname"),
         "ips": ", ".join(str(ip.get("ip_address")) for ip in ips if ip.get("ip_address")),
         "manufacturer": host.get("manufacturer"),
@@ -408,7 +432,7 @@ def cmd_networks(args: argparse.Namespace, client: Client) -> None:
 def cmd_hosts(args: argparse.Namespace, client: Client) -> None:
     params = {
         "limit": 0,
-        "network_id": args.network,
+        **scope_params(client.uses_sites(), args.network),
         "search": args.search,
         "stale": args.stale,
         "include_children": True,
@@ -421,10 +445,12 @@ def cmd_hosts(args: argparse.Namespace, client: Client) -> None:
 
 
 def cmd_services(args: argparse.Namespace, client: Client) -> None:
+    modern = client.uses_sites()
+    host_filter = ({"host_ids": [args.host]} if modern else {"host_id": args.host}) if args.host else {}
     params = {
         "limit": 0,
-        "network_id": args.network,
-        "host_id": args.host,
+        **scope_params(modern, args.network),
+        **host_filter,
         "search": args.search,
         "stale": args.stale,
     }
@@ -445,14 +471,16 @@ def cmd_aps(args: argparse.Namespace, client: Client) -> None:
 
 
 def cmd_discoveries(args: argparse.Namespace, client: Client) -> None:
+    modern = client.uses_sites()
     params = {
         "limit": args.limit,
-        "network_id": args.network,
+        **scope_params(modern, args.network),
         "historical": args.historical,
         "order_by": "updated_at",
         "order_direction": "desc",
     }
-    rows = client.data("GET", "/api/v1/discovery", params=params) or []
+    path = "/api/v1/discoveries" if modern else "/api/v1/discovery"
+    rows = client.data("GET", path, params=params) or []
     if args.json:
         output(rows, True)
     else:
@@ -478,6 +506,7 @@ def cmd_tags_ensure(args: argparse.Namespace, client: Client) -> None:
     if not args.apply:
         output({"changed": False, "dry_run": True, "would_create": args.name}, args.json)
         return
+    require_legacy_write_schema(args, client)
     created = create_tag(client, args.name, args.description, args.color, args.network)
     if args.json:
         output({"changed": True, "tag": created}, True)
@@ -486,6 +515,7 @@ def cmd_tags_ensure(args: argparse.Namespace, client: Client) -> None:
 
 
 def cmd_tag_unifi_aps(args: argparse.Namespace, client: Client) -> None:
+    require_legacy_write_schema(args, client)
     hosts = get_unifi_aps(client, args.network)
     host_ids = [str(host["id"]) for host in hosts if host.get("id")]
     tag = find_tag(client, args.tag)
@@ -524,6 +554,7 @@ def cmd_tag_unifi_aps(args: argparse.Namespace, client: Client) -> None:
 
 
 def cmd_normalize_unifi_service_order(args: argparse.Namespace, client: Client) -> None:
+    require_legacy_write_schema(args, client)
     hosts = get_unifi_aps(client, args.network)
     planned = []
     for host in hosts:
@@ -577,12 +608,13 @@ def resolve_switch(client: Client, selector: str, network_id: str | None) -> dic
     try:
         host_id = str(uuid.UUID(selector))
     except ValueError:
-        params = {"search": selector, "network_id": network_id, "limit": 0, "include_children": True}
+        params = {"search": selector, **scope_params(client.uses_sites(), network_id),
+                  "limit": 0, "include_children": True}
         hosts = client.data("GET", "/api/v1/hosts", params=params) or []
         wanted = selector.rstrip(".").casefold()
         matches = []
         for host in hosts:
-            labels = [host.get("name"), host.get("hostname")]
+            labels = [host.get("name"), host.get("hostname"), host.get("display_name")]
             labels.extend(entry.get("ip_address") for entry in host.get("ip_addresses") or [])
             if any(str(label).rstrip(".").casefold() == wanted for label in labels if label):
                 matches.append(host)
@@ -593,8 +625,8 @@ def resolve_switch(client: Client, selector: str, network_id: str | None) -> dic
             raise ScanopyError(f"Ambiguous host {selector!r}; use a host UUID or --network. Candidates: {candidates}")
         host_id = matches[0]["id"]
     host = client.data("GET", f"/api/v1/hosts/{host_id}", params={"include_children": True})
-    if not host or (network_id and host.get("network_id") != network_id):
-        raise ScanopyError("Host not found in the requested network")
+    if not host or (network_id and (host.get("site_id") or host.get("network_id")) != network_id):
+        raise ScanopyError("Host not found in the requested site or network")
     return host
 
 
@@ -607,10 +639,11 @@ def switch_port_report(client: Client, host: dict[str, Any], active_only: bool) 
     interfaces = sorted(interfaces, key=lambda row: (row.get("if_index") or 0, row.get("if_name") or ""))
     interfaces = [row for row in interfaces if not active_only or row.get("oper_status") == "Up"]
     macs = {normalized_mac(mac) for row in interfaces for mac in row.get("fdb_macs") or []}
-    network = host.get("network_id")
-    params = {"network_id": network, "limit": 0}
+    modern = bool(host.get("site_id"))
+    network = host.get("site_id") or host.get("network_id")
     if not network:
-        raise ScanopyError("Cannot determine the host's network")
+        raise ScanopyError("Cannot determine the host's site or network")
+    params = {"limit": 0, **scope_params(modern, network)}
     vlans = {}
     if any(row.get("native_vlan_id") for row in interfaces):
         vlans = {vlan["id"]: vlan for vlan in client.data("GET", "/api/v1/vlans", params=params) or []}
@@ -618,7 +651,8 @@ def switch_port_report(client: Client, host: dict[str, Any], active_only: bool) 
     if macs:
         hosts = client.data("GET", "/api/v1/hosts", params={**params, "include_children": False}) or []
         names = {row["id"]: row.get("hostname") or row.get("name") for row in hosts}
-        for entry in client.data("GET", "/api/v1/ip-addresses", params=params) or []:
+        ip_params = {"limit": 0, **scope_params(modern, network, singular=True)}
+        for entry in client.data("GET", "/api/v1/ip-addresses", params=ip_params) or []:
             mac = normalized_mac(entry.get("mac_address") or "")
             if mac not in macs:
                 continue
@@ -633,6 +667,9 @@ def switch_port_report(client: Client, host: dict[str, Any], active_only: bool) 
         vlan = vlans.get(row.get("native_vlan_id")) or {}
         port_id = row.get("lldp_port_id") or {}
         neighbor = row.get("neighbor")
+        peer_data = None
+        if modern and row.get("id"):
+            peer_data = client.data("GET", f"/api/v1/interfaces/{row['id']}/neighbours") or {}
         ports.append({
             "port": row.get("if_name") or row.get("if_descr"),
             "description": row.get("if_alias"),
@@ -646,13 +683,16 @@ def switch_port_report(client: Client, host: dict[str, Any], active_only: bool) 
                 "description": row.get("lldp_port_desc"),
                 "reference": neighbor,
             },
+            "neighbor_details": peer_data,
+            "learned_macs_reported": "fdb_macs" in row,
             "learned_macs": [
                 {"mac": mac, "inventory_matches": matches.get(normalized_mac(mac), [])}
                 for mac in row.get("fdb_macs") or []
             ],
         })
     return {"source": "scanopy_inventory", "live": False, "host_id": host["id"],
-            "network_id": network, "host": host.get("hostname") or host.get("name"),
+            ("site_id" if modern else "network_id"): network,
+            "host": host.get("hostname") or host.get("display_name") or host.get("name"),
             "last_seen_at": host.get("last_seen_at"), "ports": ports}
 
 
@@ -664,7 +704,7 @@ def cmd_switch_ports(args: argparse.Namespace, client: Client) -> None:
         return
     print(f"{report['host'] or report['host_id']} — Scanopy inventory (not live); "
           f"host last seen: {report['last_seen_at'] or 'unknown'}")
-    print("Learned MACs can be stale or belong to devices behind the port.")
+    print("Learned MACs can be stale or belong to devices behind the port. Blank fields are not proof of absence.")
     rows = []
     for port in report["ports"]:
         peer = port["neighbor"]
@@ -672,8 +712,17 @@ def cmd_switch_ports(args: argparse.Namespace, client: Client) -> None:
         for learned in port["learned_macs"]:
             labels = [match["name"] or match["ip"] for match in learned["inventory_matches"]]
             devices.append("/".join(dict.fromkeys(filter(None, labels))) or learned["mac"])
-        rows.append({**port, "neighbor_label": " ".join(filter(None, (peer["name"], peer["port"]))),
-                     "devices": ", ".join(devices)})
+        details = port["neighbor_details"] or {}
+        peers = [" ".join(filter(None, (peer["name"], peer["port"])))]
+        for candidate in details.get("candidates") or []:
+            evidence = (candidate.get("base") or {}).get("evidence") or {}
+            port_id = (evidence.get("lldp_port_id") or {}).get("value") or evidence.get("cdp_port_id")
+            label = evidence.get("lldp_sys_name") or evidence.get("cdp_device_id")
+            peers.append(" ".join(filter(None, (label, port_id))))
+        peers = list(dict.fromkeys(filter(None, peers)))
+        if not peers and details.get("neighbours"):
+            peers = [f"{len(details['neighbours'])} resolved (see --json)"]
+        rows.append({**port, "neighbor_label": ", ".join(peers), "devices": ", ".join(devices)})
     render_table(rows, [("port", "PORT"), ("link", "LINK"), ("admin", "ADMIN"),
                         ("native_vlan", "NATIVE VLAN"), ("description", "DESCRIPTION"),
                         ("neighbor_label", "NEIGHBOR"), ("devices", "LEARNED (see --json for full list)"),
@@ -708,6 +757,10 @@ def add_json(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--json", action="store_true", help="print machine-readable JSON")
 
 
+def add_scope(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--site", "--network", dest="network", help="site or legacy network UUID")
+
+
 def build_parser(config: dict[str, Any] | None = None) -> argparse.ArgumentParser:
     config = config or {}
     parser = argparse.ArgumentParser(description="Secure CLI for the Scanopy API")
@@ -736,34 +789,34 @@ def build_parser(config: dict[str, Any] | None = None) -> argparse.ArgumentParse
     p = sub.add_parser("version", help="show server and API versions (no authentication)")
     add_json(p); p.set_defaults(func=cmd_version)
 
-    p = sub.add_parser("networks", help="list accessible networks")
+    p = sub.add_parser("sites", aliases=["networks"], help="list accessible sites (networks on older servers)")
     add_json(p); p.set_defaults(func=cmd_networks)
 
     p = sub.add_parser("hosts", help="list or search hosts")
-    p.add_argument("--network", help="network UUID")
+    add_scope(p)
     p.add_argument("--search", help="free-text search")
     p.add_argument("--stale", choices=("true", "false"), help="filter by staleness")
     add_json(p); p.set_defaults(func=cmd_hosts)
 
     p = sub.add_parser("switch-ports", help="show ports and neighbors from Scanopy inventory (not live)")
     p.add_argument("host", help="exact host name, IP address, or host UUID")
-    p.add_argument("--network", help="network UUID to disambiguate hosts")
+    add_scope(p)
     p.add_argument("--active-only", action="store_true", help="show only interfaces last reported up")
     add_json(p); p.set_defaults(func=cmd_switch_ports)
 
     p = sub.add_parser("services", help="list or search services")
-    p.add_argument("--network", help="network UUID")
+    add_scope(p)
     p.add_argument("--host", help="host UUID")
     p.add_argument("--search", help="free-text search")
     p.add_argument("--stale", choices=("true", "false"), help="filter by staleness")
     add_json(p); p.set_defaults(func=cmd_services)
 
     p = sub.add_parser("aps", help="list hosts with the exact Unifi Access Point service definition")
-    p.add_argument("--network", help="network UUID")
+    add_scope(p)
     add_json(p); p.set_defaults(func=cmd_aps)
 
     p = sub.add_parser("discoveries", help="list discovery configurations or history")
-    p.add_argument("--network", help="network UUID")
+    add_scope(p)
     p.add_argument("--historical", choices=("true", "false"), help="true for completed runs, false for configurations")
     p.add_argument("--limit", type=int, default=20)
     add_json(p); p.set_defaults(func=cmd_discoveries)
@@ -776,13 +829,13 @@ def build_parser(config: dict[str, Any] | None = None) -> argparse.ArgumentParse
     p.add_argument("name")
     p.add_argument("--description")
     p.add_argument("--color", choices=COLORS, default="Yellow")
-    p.add_argument("--network", help="network UUID used to resolve the organization")
+    add_scope(p)
     p.add_argument("--apply", action="store_true")
     add_json(p); p.set_defaults(func=cmd_tags_ensure)
 
     p = sub.add_parser("tag-unifi-aps", help="bulk-tag all detected UniFi AP hosts; dry-run unless --apply")
     p.add_argument("tag")
-    p.add_argument("--network", help="network UUID")
+    add_scope(p)
     p.add_argument("--description", default="Automatically assigned to hosts detected as UniFi access points")
     p.add_argument("--color", choices=COLORS, default="Green")
     p.add_argument("--apply", action="store_true")
@@ -792,7 +845,7 @@ def build_parser(config: dict[str, Any] | None = None) -> argparse.ArgumentParse
         "normalize-unifi-service-order",
         help="put Unifi Access Point first on detected AP hosts; dry-run unless --apply",
     )
-    p.add_argument("--network", help="network UUID")
+    add_scope(p)
     p.add_argument("--apply", action="store_true")
     add_json(p); p.set_defaults(func=cmd_normalize_unifi_service_order)
 

@@ -20,6 +20,7 @@ class SwitchPortsTests(unittest.TestCase):
             ],
         }
         self.client = Mock()
+        self.client.uses_sites.return_value = False
         self.client.data.side_effect = lambda method, path, **kw: {
             "/api/v1/vlans": [{"id": "vlan-id", "vlan_number": 20}],
             "/api/v1/hosts": [{"id": "device-id", "name": "device"}],
@@ -51,6 +52,38 @@ class SwitchPortsTests(unittest.TestCase):
         self.client.data.return_value = [self.host, {**self.host, "id": "other"}]
         with self.assertRaisesRegex(scanopy.ScanopyError, "Ambiguous"):
             scanopy.resolve_switch(self.client, "access-switch", None)
+
+    def test_current_schema_keeps_neighbor_evidence_and_scopes_requests(self):
+        host = {**self.host, "network_id": None, "site_id": "site-id",
+                "interfaces": [{**self.host["interfaces"][1], "id": "port-id"}]}
+        previous = self.client.data.side_effect
+        peers = {"neighbours": [{"neighbor": {"type": "Host", "id": "device-id"}}],
+                 "candidates": [{"base": {"evidence": {"lldp_sys_name": "device"}}}]}
+        path = "/api/v1/interfaces/port-id/neighbours"
+        self.client.data.side_effect = lambda method, route, **kw: peers if route == path else previous(method, route, **kw)
+        report = scanopy.switch_port_report(self.client, host, False)
+        self.assertEqual(report["site_id"], "site-id")
+        self.assertNotIn("network_id", report)
+        self.assertEqual(report["ports"][0]["neighbor_details"], peers)
+        self.client.data.assert_any_call("GET", "/api/v1/vlans", params={"limit": 0, "site_ids": ["site-id"]})
+        self.client.data.assert_any_call("GET", "/api/v1/ip-addresses", params={"limit": 0, "site_id": "site-id"})
+        self.client.data.assert_any_call("GET", path)
+
+    def test_sites_alias_dispatches_to_versioned_endpoints(self):
+        for version, path in (("0.17.8", "networks"), ("0.20.1", "sites")):
+            with self.subTest(version=version):
+                client = scanopy.Client("https://scanopy.example.org", "unused")
+                client.data = Mock(side_effect=[{"server_version": version}, []])
+                self.assertEqual(scanopy.list_networks(client), [])
+                client.data.assert_called_with("GET", f"/api/v1/{path}", params={"limit": 0})
+                self.assertIs(scanopy.build_parser().parse_args(["networks"]).func, scanopy.cmd_networks)
+
+    def test_current_schema_blocks_legacy_write_helpers(self):
+        self.client.uses_sites.return_value = True
+        args = scanopy.build_parser().parse_args(["tag-unifi-aps", "role:ap", "--apply"])
+        with self.assertRaisesRegex(scanopy.ScanopyError, "not verified"):
+            args.func(args, self.client)
+        self.client.data.assert_not_called()
 
     def test_redirect_not_followed(self):
         handler = scanopy.NoRedirect()
