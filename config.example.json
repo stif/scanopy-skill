@@ -1,0 +1,4 @@
+{
+  "url": "https://scanopy.example.org",
+  "token_file": "~/.config/scanopy/api-token"
+}
